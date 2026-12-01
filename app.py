@@ -1,14 +1,15 @@
 """Offline Flask + Leaflet valuation service. Start with python app.py."""
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import json
 import math
 import os
 import secrets
 from threading import Lock
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 import joblib
@@ -16,7 +17,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 from affine import Affine
-from flask import Flask, Response, jsonify, render_template, request, send_file
+from flask import Flask, Response, jsonify, redirect, render_template, request, send_file, session, url_for
 from pyproj import Transformer
 from rasterio.features import geometry_mask
 from rasterio.transform import array_bounds, from_bounds
@@ -347,9 +348,75 @@ def assessment(percent):
     return 'Fair'
 
 
+def configure_site_access(app):
+    password = os.getenv('CME434_ACCESS_PASSWORD')
+    on_render = os.getenv('RENDER') == 'true'
+    if not password and not on_render:
+        return
+
+    expected = password.encode('utf-8') if password else None
+    app.config.update(
+        SECRET_KEY=secrets.token_bytes(32),
+        SESSION_COOKIE_NAME='konya_access',
+        SESSION_COOKIE_SECURE=on_render,
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE='Lax',
+        PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+    )
+
+    # Waitress runs one process with multiple threads. Share the limit across clients.
+    failed = deque()
+    attempt_lock = Lock()
+    attempt_limit = 6
+    attempt_window = 300
+
+    @app.before_request
+    def require_site_access():
+        if request.endpoint == 'health':
+            return
+        if expected is None:
+            return 'Site access is temporarily unavailable.', 503
+        if request.endpoint == 'site_login' or session.get('site_access'):
+            return
+        if request.method in ('GET', 'HEAD') and not request.path.startswith(('/api/', '/static/')):
+            return redirect(url_for('site_login'))
+        return jsonify(error='Site access required.'), 401
+
+    @app.after_request
+    def prevent_private_caching(response):
+        if request.endpoint != 'health':
+            response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @app.route('/login', methods=['GET', 'POST'])
+    def site_login():
+        if session.get('site_access'):
+            return redirect(url_for('index'))
+        if request.method == 'GET':
+            return render_template('login.html', error=None)
+
+        submitted = request.form.get('password', '').encode('utf-8')
+        with attempt_lock:
+            now = monotonic()
+            while failed and failed[0] + attempt_window <= now:
+                failed.popleft()
+            if len(failed) >= attempt_limit:
+                retry_after = str(math.ceil(failed[0] + attempt_window - now))
+                return render_template('login.html', error='Too many attempts. Try again in a few minutes.'), 429, {'Retry-After': retry_after}
+            if not secrets.compare_digest(submitted, expected):
+                failed.append(now)
+                return render_template('login.html', error='Incorrect password.'), 401
+
+        session.clear()
+        session.permanent = True
+        session['site_access'] = True
+        return redirect(url_for('index'), code=303)
+
+
 def create_app():
     app = Flask(__name__)
     app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024
+    configure_site_access(app)
     service = ValuationService()
 
     @app.errorhandler(ValueError)
